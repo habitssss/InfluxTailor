@@ -55,6 +55,18 @@ for _ in {1..40}; do
   sleep 1
 done
 docker cp "$id:$dir" "$work/tsm"
+# Exercise the typed block exporter without a transform. The right endpoint
+# excludes room B by one nanosecond, and the power series is filtered out.
+cat > "$work/window.yml" <<YAML
+data_path: '$work/tsm'
+output_path: '$work/window.lp'
+measurements: [weather]
+start: 2024-03-09T16:00:00.000000001Z
+end: 2024-03-09T16:00:00.000000002Z
+YAML
+"$it" --config "$work/window.yml"
+head -n 1 examples/sample.lp | diff -u - "$work/window.lp"
+echo 'PASS: TSM measurement and nanosecond window'
 for target in dst online; do
 echo "Testing $target"
 if [[ "$target" == dst ]]; then

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -9,7 +10,6 @@ import (
 	"os"
 	"os/signal"
 	"slices"
-	"strings"
 	"syscall"
 	"time"
 
@@ -57,6 +57,8 @@ func run(ctx context.Context, c config.Config, dry bool) (stats, error) {
 		return s, e
 	}
 	defer out.cleanup()
+	var scratch []byte
+	var validator lpCache
 	process := func(p models.Point) error {
 		if e := ctx.Err(); e != nil {
 			return e
@@ -82,12 +84,15 @@ func run(ctx context.Context, c config.Config, dry bool) (stats, error) {
 			}
 			p = q
 		}
-		line := p.String()
-		if len(line)+1 > maxLine || strings.ContainsAny(line, "\r\n") {
+		scratch = p.AppendString(scratch[:0])
+		line := scratch
+		if len(line)+1 > maxLine || bytes.ContainsAny(line, "\r\n") {
 			return errors.New("oversized or multiline output")
 		}
-		if _, err := parseLine([]byte(line)); err != nil {
-			return fmt.Errorf("invalid output: %w", err)
+		if _, valid := validator.match(line, nil); !valid {
+			if _, err := parseLine(line); err != nil {
+				return fmt.Errorf("invalid output: %w", err)
+			}
 		}
 		s.prepared++
 		return out.write(line)
@@ -95,7 +100,8 @@ func run(ctx context.Context, c config.Config, dry bool) (stats, error) {
 	if c.Source != nil {
 		e = queryBucket(ctx, c, process)
 	} else {
-		e = extract(ctx, c.DataPath, process, &s)
+		src := source{cfg: c, send: process, write: out.write, bulk: out.bulk, stats: &s}
+		e = src.extract(ctx)
 	}
 	if e != nil {
 		return s, e

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -60,16 +61,9 @@ func javascript(ctx context.Context, src string) (transform, func(), error) {
 		if e != nil {
 			return nil, e
 		}
-		obj := vm.NewObject()
-		tags := vm.NewObject()
-		fs := vm.NewObject()
-		for _, o := range []*goja.Object{obj, tags, fs} {
-			if e := o.SetPrototype(nil); e != nil {
-				return nil, e
-			}
-		}
-		for k, v := range p.Tags().Map() {
-			tags.Set(k, v)
+		obj, tags, fs := vm.CreateObject(nil), vm.CreateObject(nil), vm.CreateObject(nil)
+		for _, tag := range p.Tags() {
+			tags.Set(string(tag.Key), string(tag.Value))
 		}
 		for k, v := range fields {
 			switch n := v.(type) {
@@ -160,25 +154,31 @@ func wasm(ctx context.Context, code []byte) (transform, func(), error) {
 		closeFn()
 		return nil, nil, errors.New("expected memory, alloc and transform exports")
 	}
+	var scratch []byte
+	var stack [2]uint64
 	return func(p models.Point) (models.Point, error) {
 		call, cancel := context.WithTimeout(ctx, scriptTimeout)
 		defer cancel()
-		b := []byte(p.String())
-		ptr, e := alloc.Call(call, uint64(len(b)))
-		if e != nil {
+		scratch = p.AppendString(scratch[:0])
+		b := scratch
+		stack[0] = uint64(len(b))
+		if e := alloc.CallWithStack(call, stack[:1]); e != nil {
 			return nil, e
 		}
-		if !mem.Write(uint32(ptr[0]), b) {
+		if !mem.Write(uint32(stack[0]), b) {
 			return nil, errors.New("invalid WASM input range")
 		}
-		out, e := fn.Call(call, ptr[0], uint64(len(b)))
-		if e != nil || out[0] == 0 {
+		stack[1] = uint64(len(b))
+		if e := fn.CallWithStack(call, stack[:]); e != nil || stack[0] == 0 {
 			return nil, e
 		}
-		n := uint32(out[0])
-		data, ok := mem.Read(uint32(out[0]>>32), n)
+		n := uint32(stack[0])
+		data, ok := mem.Read(uint32(stack[0]>>32), n)
 		if !ok || n > maxLine {
 			return nil, errors.New("invalid WASM output range")
+		}
+		if bytes.Equal(data, b) {
+			return p, nil
 		}
 		return parseLine(data)
 	}, closeFn, nil

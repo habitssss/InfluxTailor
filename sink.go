@@ -18,14 +18,15 @@ import (
 )
 
 type sink struct {
-	write   func(string) error
+	bulk    func([]byte) error
+	write   func([]byte) error
 	finish  func() error
 	cleanup func()
 }
 
 func newSink(ctx context.Context, c config.Config, dry bool, s *stats) (sink, error) {
 	if dry {
-		return sink{func(string) error { return nil }, func() error { return nil }, func() {}}, nil
+		return sink{write: func([]byte) error { return nil }, finish: func() error { return nil }, cleanup: func() {}}, nil
 	}
 	if c.HTTPURL != "" || c.Target != nil {
 		return remote(ctx, c, s), nil
@@ -57,9 +58,15 @@ func newSink(ctx context.Context, c config.Config, dry bool, s *stats) (sink, er
 		gz = gzip.NewWriter(w)
 		w = gz
 	}
-	bw := bufio.NewWriterSize(w, 1<<20)
+	bw := bufio.NewWriterSize(w, 512<<10)
 	return sink{
-		write:   func(line string) error { _, e := bw.WriteString(line + "\n"); return e },
+		bulk: func(data []byte) error { _, err := bw.Write(data); return err },
+		write: func(line []byte) error {
+			if _, err := bw.Write(line); err != nil {
+				return err
+			}
+			return bw.WriteByte('\n')
+		},
 		cleanup: func() { f.Close(); os.Remove(f.Name()) },
 		finish: func() error {
 			if e := bw.Flush(); e != nil {
@@ -90,7 +97,11 @@ func remote(ctx context.Context, c config.Config, s *stats) sink {
 		c.HTTPURL = c.Target.Endpoint(true)
 		auth = c.Target.Authorization()
 	}
-	var buf bytes.Buffer
+	var buf, compressed bytes.Buffer
+	var gz *gzip.Writer
+	if c.Compress {
+		gz = gzip.NewWriter(&compressed)
+	}
 	n := 0
 	flush := func() error {
 		if n == 0 {
@@ -98,17 +109,19 @@ func remote(ctx context.Context, c config.Config, s *stats) sink {
 		}
 		data := buf.Bytes()
 		if c.Compress {
-			var z bytes.Buffer
-			gz := gzip.NewWriter(&z)
+			compressed.Reset()
+			gz.Reset(&compressed)
 			if _, e := gz.Write(data); e != nil {
 				return e
 			}
 			if e := gz.Close(); e != nil {
 				return e
 			}
-			data = z.Bytes()
+			data = compressed.Bytes()
 		}
-		req, e := http.NewRequestWithContext(ctx, "POST", c.HTTPURL, bytes.NewReader(data))
+		// An HTTP transport can finish reading the body after returning a response.
+		// Do not share mutable compression buffers with it.
+		req, e := http.NewRequestWithContext(ctx, "POST", c.HTTPURL, bytes.NewReader(bytes.Clone(data)))
 		if e != nil {
 			return e
 		}
@@ -133,18 +146,18 @@ func remote(ctx context.Context, c config.Config, s *stats) sink {
 		n = 0
 		return nil
 	}
-	return sink{func(line string) error {
+	return sink{write: func(line []byte) error {
 		if buf.Len()+len(line)+1 > maxLine {
 			if e := flush(); e != nil {
 				return e
 			}
 		}
-		buf.WriteString(line)
+		buf.Write(line)
 		buf.WriteByte('\n')
 		n++
 		if n >= c.BatchSize {
 			return flush()
 		}
 		return nil
-	}, flush, client.CloseIdleConnections}
+	}, finish: flush, cleanup: client.CloseIdleConnections}
 }

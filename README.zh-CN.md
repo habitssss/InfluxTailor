@@ -92,4 +92,4 @@ zig cc -target wasm32-freestanding -Os -nostdlib -Wl,--no-entry -Wl,--export-mem
 - `make test`：vet、竞态检测和测试，含真实 TSM 编解码、删除范围、损坏块、类型、gzip、JS/WASM、HTTP 失败和文件保护。
 - `make integration`：需要本机 Docker、Bash、curl、OpenSSL、Python 3。启动隔离的 `influxdb:2.7-alpine`，仅映射本机随机端口；写入示例并复制生成的 TSM，分别从 TSM 和在线源读取，使用 JS 清洗，分两批 gzip 写入两个新桶，再通过 Flux 查询逐条比对。退出时清理容器和临时文件。
 - `make matrix`：逐个测试上述 39 个服务端版本，核对实际版本和 Git 提交。可用 `VERSION=2.0.0 make matrix` 单测。需网络、磁盘空间、Docker 的 Linux amd64 和 arm64 运行能力。早期版本用 Quay，2.7.2、2.10.0、2.10.2 使用固定 SHA256 的 InfluxData 归档，其余用 Docker Hub。
-- `make bench`：每轮读取、验证并写出 10,000 行本地 LP，不含脚本、压缩、TSM 或网络；不能据此推断生产迁移吞吐量。
+- `make bench`：测试 LP/TSM 导出、时间筛选、标签修改、删除范围、脚本、gzip、本机 HTTP 和 Flux CSV 解析。详见[性能数据与复测方法](docs/performance.md)，包括 TSM 并行导出额外占用的内存。HTTP 基准不包含数据库实际写入。

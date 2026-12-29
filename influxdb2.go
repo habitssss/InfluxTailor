@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -71,6 +72,11 @@ func fluxValue(typ, s string) (any, error) {
 func readFlux(body io.Reader, send emit) error {
 	r := csv.NewReader(body)
 	r.FieldsPerRecord = -1
+	r.ReuseRecord = true // Keep copies of metadata; data rows are consumed synchronously.
+	var tagCols []int
+	var previous []string
+	var tags models.Tags
+	var measurement, field, value, timestamp int
 	var types, defaults, header []string
 	var col map[string]int
 	for {
@@ -86,12 +92,12 @@ func readFlux(body io.Reader, send emit) error {
 		}
 		switch row[0] {
 		case "#datatype":
-			types = row
+			types = slices.Clone(row)
 			header = nil
 			defaults = nil
 			continue
 		case "#default":
-			defaults = row
+			defaults = slices.Clone(row)
 			continue
 		case "#group":
 			continue
@@ -106,19 +112,28 @@ func readFlux(body io.Reader, send emit) error {
 			return errors.New("invalid Flux column count")
 		}
 		if header == nil {
-			header = row
+			header = slices.Clone(row)
+			tagCols = tagCols[:0]
+			previous = nil
+			tags = nil
 			col = make(map[string]int, len(row))
 			for i, k := range row {
 				if _, exists := col[k]; exists {
 					return fmt.Errorf("duplicate Flux column %q", k)
 				}
 				col[k] = i
+				switch k {
+				case "", "result", "table", "_start", "_stop", "_time", "_field", "_value", "_measurement":
+				default:
+					tagCols = append(tagCols, i)
+				}
 			}
 			for _, k := range []string{"_measurement", "_time", "_field", "_value"} {
 				if col[k] == 0 {
 					return fmt.Errorf("missing Flux column %s", k)
 				}
 			}
+			measurement, field, value, timestamp = col["_measurement"], col["_field"], col["_value"], col["_time"]
 			continue
 		}
 		for i, v := range row {
@@ -126,26 +141,39 @@ func readFlux(body io.Reader, send emit) error {
 				row[i] = defaults[i]
 			}
 		}
-		ts, err := time.Parse(time.RFC3339Nano, row[col["_time"]])
+		ts, err := time.Parse(time.RFC3339Nano, row[timestamp])
 		if err != nil {
 			return err
 		}
-		idx := col["_value"]
-		v, err := fluxValue(types[idx], row[idx])
+		v, err := fluxValue(types[value], row[value])
 		if err != nil {
 			return err
 		}
-		tags := map[string]string{}
-		for i, k := range header {
-			switch k {
-			case "", "result", "table", "_start", "_stop", "_time", "_field", "_value", "_measurement":
-				continue
-			}
-			if row[i] != "" {
-				tags[k] = row[i]
+		// A table usually contains many consecutive points with the same tags.
+		// Check actual tag values too: another table can reuse the same header.
+		changed := previous == nil
+		if !changed {
+			for j, i := range tagCols {
+				if previous[j] != row[i] {
+					changed = true
+					break
+				}
 			}
 		}
-		p, err := models.NewPoint(row[col["_measurement"]], models.NewTags(tags), models.Fields{row[col["_field"]]: v}, ts)
+		if changed {
+			if previous == nil {
+				previous = make([]string, len(tagCols))
+			}
+			m := make(map[string]string, len(tagCols))
+			for j, i := range tagCols {
+				previous[j] = row[i]
+				if row[i] != "" {
+					m[header[i]] = row[i]
+				}
+			}
+			tags = models.NewTags(m)
+		}
+		p, err := models.NewPoint(row[measurement], tags, models.Fields{row[field]: v}, ts)
 		if err != nil {
 			return err
 		}

@@ -12,16 +12,29 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/influxdata/influxdb/models"
 	"github.com/influxdata/influxdb/tsdb/engine/tsm1"
+	"influxtailor/config"
 )
 
 const maxLine = 8 << 20
 
-func extract(ctx context.Context, path string, send emit, s *stats) error {
+type source struct {
+	cfg    config.Config
+	chunks []exportChunk
+	send   emit
+	bulk   func([]byte) error
+	write  func([]byte) error // sink consumes the bytes before returning
+	*stats
+}
+
+func (s *source) extract(ctx context.Context) error {
+	path := s.cfg.DataPath
 	err := filepath.WalkDir(path, func(name string, d fs.DirEntry, e error) error {
 		if e != nil {
 			return e
@@ -40,9 +53,9 @@ func extract(ctx context.Context, path string, send emit, s *stats) error {
 		}
 		switch {
 		case strings.HasSuffix(name, ".tsm"):
-			e = readTSM(ctx, name, send)
+			e = s.readTSM(ctx, name)
 		case name == path && (strings.HasSuffix(name, ".lp") || strings.HasSuffix(name, ".lp.gz")):
-			e = readLP(ctx, name, send)
+			e = s.readLP(ctx, name)
 		default:
 			return nil
 		}
@@ -69,7 +82,7 @@ func parseLine(b []byte) (models.Point, error) {
 	return ps[0], nil
 }
 
-func readLP(ctx context.Context, name string, send emit) error {
+func (s *source) readLP(ctx context.Context, name string) error {
 	f, e := os.Open(name)
 	if e != nil {
 		return e
@@ -87,6 +100,7 @@ func readLP(ctx context.Context, name string, send emit) error {
 	}
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 65536), maxLine+2)
+	var lp lpCache
 	for n := 1; sc.Scan(); n++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -95,9 +109,16 @@ func readLP(ctx context.Context, name string, send emit) error {
 		if len(b) == 0 || b[0] == '#' {
 			continue
 		}
-		p, e := parseLine(b)
-		if e == nil {
-			e = send(p)
+		handled := false
+		if s.cfg.Script == "" {
+			handled, e = lp.process(b, s)
+		}
+		if !handled {
+			var p models.Point
+			p, e = parseLine(b)
+			if e == nil {
+				e = s.send(p)
+			}
 		}
 		if e != nil {
 			return fmt.Errorf("line %d: %w", n, e)
@@ -106,7 +127,7 @@ func readLP(ctx context.Context, name string, send emit) error {
 	return sc.Err()
 }
 
-func readTSM(ctx context.Context, name string, send emit) error {
+func (s *source) readTSM(ctx context.Context, name string) error {
 	f, e := os.Open(name)
 	if e != nil {
 		return e
@@ -117,25 +138,75 @@ func readTSM(ctx context.Context, name string, send emit) error {
 		return e
 	}
 	defer r.Close()
+	var batch typedBlock
+	var entries []tsm1.IndexEntry
 	for i := range r.KeyCount() {
-		key, _ := r.KeyAt(i)
+		key, kind := r.KeyAt(i)
 		series, field := tsm1.SeriesAndFieldFromCompositeKey(key)
 		if len(field) == 0 {
 			return errors.New("missing TSM field")
 		}
 		measurement, tags := models.ParseKey(series)
-		tombs := r.TombstoneRange(key)
-		// Decode only one block at a time. Raw block access bypasses tombstone filtering.
-		for _, entry := range r.Entries(key) {
+		tombs := deletionRanges(r.TombstoneRange(key))
+		skipSeries := len(s.cfg.Measurements) > 0 && !slices.Contains(s.cfg.Measurements, measurement)
+		batch.line = nil
+		fast := s.cfg.Script == ""
+		blocks := r.ReadEntries(key, &entries)
+		if len(blocks) >= 64 && fast && !skipSeries && s.bulk != nil && len(tombs) == 0 &&
+			kind != tsm1.BlockString && s.cfg.Start == nil && s.cfg.End == nil {
+			if err := batch.init(measurement, tags, string(field), s.cfg.AddTags); err != nil {
+				return err
+			}
+			done, err := s.parallelSeries(ctx, r, blocks, batch.line)
+			if err != nil {
+				return err
+			}
+			blocks = blocks[done:]
+		}
+		for j := range blocks {
+			entry := &blocks[j]
 			if e := ctx.Err(); e != nil {
 				return e
 			}
-			sum, data, e := r.ReadBytes(&entry, nil)
+			data, e := readBlock(r, entry)
 			if e != nil {
 				return e
 			}
-			if crc32.ChecksumIEEE(data) != sum {
-				return fmt.Errorf("checksum mismatch at %d", entry.Offset)
+			// The maximum timestamp is inclusive, but the job's upper bound is exclusive.
+			outside := skipSeries ||
+				(s.cfg.Start != nil && time.Unix(0, entry.MaxTime).Before(*s.cfg.Start)) ||
+				(s.cfg.End != nil && !time.Unix(0, entry.MinTime).Before(*s.cfg.End))
+			deleted := tombs
+			if len(deleted) > 0 && deleted[0].Max < entry.MinTime {
+				// The normalized ranges have monotonically increasing endpoints.
+				first := sort.Search(len(deleted), func(i int) bool { return deleted[i].Max >= entry.MinTime })
+				deleted = deleted[first:]
+			}
+			if len(deleted) > 0 && deleted[0].Min > entry.MaxTime {
+				deleted = nil
+			}
+			if outside && len(deleted) == 0 {
+				count, err := tsm1.BlockCount(data)
+				if err != nil {
+					return err
+				}
+				if count <= 0 {
+					return errors.New("invalid TSM timestamp count")
+				}
+				s.read += int64(count)
+				s.filtered += int64(count)
+				continue
+			}
+			if fast {
+				if batch.line == nil {
+					if err := batch.init(measurement, tags, string(field), s.cfg.AddTags); err != nil {
+						return err
+					}
+				}
+				if err := batch.export(ctx, data, s, deleted, outside); err != nil {
+					return err
+				}
+				continue
 			}
 			values, e := tsm1.DecodeBlock(data, nil)
 			if e != nil {
@@ -144,7 +215,7 @@ func readTSM(ctx context.Context, name string, send emit) error {
 		points:
 			for _, v := range values {
 				ns := v.UnixNano()
-				for _, t := range tombs {
+				for _, t := range deleted {
 					if ns >= t.Min && ns <= t.Max {
 						continue points
 					}
@@ -153,11 +224,25 @@ func readTSM(ctx context.Context, name string, send emit) error {
 				if e != nil {
 					return e
 				}
-				if e = send(p); e != nil {
+				if e = s.send(p); e != nil {
 					return e
 				}
 			}
 		}
 	}
 	return nil
+}
+
+func readBlock(r *tsm1.TSMReader, entry *tsm1.IndexEntry) ([]byte, error) {
+	sum, data, err := r.ReadBytes(entry, nil)
+	if err != nil {
+		return nil, err
+	}
+	if crc32.ChecksumIEEE(data) != sum {
+		return nil, fmt.Errorf("checksum mismatch at %d", entry.Offset)
+	}
+	if len(data) < 2 {
+		return nil, errors.New("short TSM block")
+	}
+	return data, nil
 }

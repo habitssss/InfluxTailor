@@ -1,0 +1,3 @@
+weather,room=A temp=23.5 1710000000000000001
+weather,room=B temp=130.5 1710000000000000002
+power,room=A count=9007199254740993i,active=true,label="a b" 1710000000000000003

@@ -1,0 +1,15 @@
+# Both buckets must exist. Environment variables contain raw tokens (no "Token " prefix).
+influxdb2_source:
+  url: http://127.0.0.1:8086
+  org: lab
+  bucket: src
+  token_env: INFLUX_READ_TOKEN
+influxdb2_target:
+  url: http://127.0.0.1:8086
+  org: lab
+  bucket: dst
+  token_env: INFLUX_WRITE_TOKEN
+start: 2024-03-09T00:00:00Z
+end: 2024-03-11T00:00:00Z
+batch_size: 5000
+compress: true

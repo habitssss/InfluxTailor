@@ -1,0 +1,8 @@
+data_path: examples/sample.lp
+output_path: demo.lp
+start: 2024-03-09T00:00:00Z
+end: 2024-03-11T00:00:00Z
+measurements: [weather, power]
+add_tags:
+  region: Shanghai
+script: examples/clean.js

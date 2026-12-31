@@ -50,12 +50,38 @@ add_tags: {region: Shanghai}
 script: examples/clean.js
 ```
 
-来源在 `data_path` 和 `influxdb2_source` 之间二选一，目标在 `output_path`、`http_url` 和 `influxdb2_target` 之间三选一。执行顺序：测量名精确匹配 → 时间范围 `[start, end)` → 合并标签（同名覆盖）→ 脚本 → 校验 → 写入。省略过滤条件表示不限。时间建议 RFC3339 UTC。`compress` 默认 false；开启时输出 gzip 内容，建议使用 `.lp.gz`。
+来源选 `data_path`、`data_paths` 或 `influxdb2_source` 之一；目标选 `output_path`、`http_url`、`destination` 或 `influxdb2_target` 之一。执行顺序：测量名精确匹配 → 时间范围 `[start, end)` → 合并标签（同名覆盖）→ 脚本 → 校验 → 写入。省略过滤条件表示不限。时间建议 RFC3339 UTC。`compress` 默认 false；开启时输出 gzip 内容，建议使用 `.lp.gz`。
 
 - 输入可以是单个 `.tsm`、递归查找 `.tsm` 的目录，或单个 `.lp` / `.lp.gz`。不跟随符号链接。LP 必须每行一个点，显式纳秒时间戳，忽略空行和 `#` 注释。输出每行含换行符最多 8 MiB。
 - TSM 基于 InfluxDB 1.8.10 的纯 Go TSM1 读取器，已用 InfluxDB OSS 2.x 系列实测。逐块校验 CRC、解码并应用对应的 tombstone 删除范围。**请使用同一个桶的一致、只读快照并保留 tombstone 文件**。不读 WAL、未刷新缓存、元数据或 InfluxDB 3 的 Parquet；不跨文件去重或合并。不要把整个多桶目录作为一个桶迁移。
 - TSM 是按字段存储的，每个字段值独立进入脚本；同时间戳多个字段不会自动聚合。LP 输入则保留一行内的全部字段。因此示例 3 行写入数据库后，从 TSM 读取为 5 个字段值。脚本需要能处理缺少某个字段的情况。
 - 本地输出使用同目录临时文件，成功后发布。默认使用硬链接防覆盖，需要文件系统支持；`overwrite: true` 时通过重命名替换。已有文件在读取或脚本失败时保持不变。输出请放在数据库目录外。
+
+## 导出 LP 后导入其他数据库
+
+导出任务使用 `output_path: export.lp`，再运行单独的导入任务。以已建好的 GreptimeDB 为例：
+
+```yaml
+data_path: export.lp
+destination:
+  type: greptimedb
+  url: http://127.0.0.1:4000
+  database: public
+batch_size: 5000
+```
+
+[配置示例](examples/targets/)覆盖 InfluxDB 1.x、InfluxDB 3 Core、QuestDB、VictoriaMetrics、GreptimeDB、TDengine、CnosDB。填基础 URL，按需用 `destination.authorization_env` 指定存放完整鉴权头的环境变量。先跑 `--dry-run`。QuestDB 默认建表为微秒，VictoriaMetrics 为毫秒且只接收数值；默认拒绝精度不匹配，明确接受截断时才设置 `destination.allow_precision_loss: true`。TSM/Flux 同一时间戳的多个字段分行输出，目标库未必自动合并。详见[实测版本和限制](docs/targets.md)。`make targets` 用隔离容器写入并回查。
+
+### 大批量任务
+
+- `data_path: "-"` 从标准输入读未压缩 LP。多路径可改用 `data_paths: [/disk1/snapshot, /disk2/part.lp.gz]` 和 `read_workers: 2`。按配置顺序处理，目录内按词法顺序遍历。拒绝重复文件和硬链接别名。并发预读 LP、解压 gzip，或预热 TSM 文件头尾；不是同时解码多个完整 TSM 文件。快照须保持只读不变。
+- `write_workers: 4` 允许同时发送四个 HTTP 批次。读写并发参数默认串行（0 或 1），上限均为 8。**并发写不保证批次到达顺序**，失败时会取消未完成的请求，但已发送的批次可能已落库。涉及覆盖顺序时保持单写。详见[性能实测和复现方法](docs/scaling.md)。
+
+## 断点续传与失败恢复
+
+参考 `examples/recover.yml` 和[恢复语义与故障测试](docs/recovery.md)。不可变的 LP、LP.gz、TSM 文件或快照可配置 `checkpoint_path: import-progress.json`，仅用于没有脚本的 HTTP 导入。发生故障后先检查目标库，再用同一配置重跑。已完成的任务不会重复提交。普通 LP 按字节定位，gzip 从当前文件开头解压到断点，TSM 定位到键、块和样本。不要更换租户或修改快照。`--dry-run` 始终从头检查，不修改断点。
+
+`max_retries: 3` 允许每批最多额外尝试三次；`adaptive: true` 在 `write_workers` 和 `batch_size` 上限内调节并发和批量。默认不开启。**断点和重试不能保证恰好一次**：应答丢失或同一并发窗口部分失败会导致重发，仅用于可接受重复写入的目标。在线查询、标准输入和有状态脚本请先导出到文件。`--runtime-stats` 每分钟及退出时报告堆内存、GC 和 HTTP 连接复用。
 
 ## 写入 HTTP
 
@@ -71,7 +97,7 @@ compress: true
 
 `authorization_env` 指定环境变量名，其值是完整 Authorization 头（例如 `Token <token>`），不要把凭据放进 URL 或仓库。使用 HTTPS，明文 HTTP 仅建议本机测试。其他接口需要自行提供正确写入 URL，并确认类型、纳秒精度和 gzip 支持。
 
-每批最多 `batch_size` 行（默认 5000）及 8 MiB 未压缩数据；请求超时 30 秒，不跟随重定向，仅 2xx 算接收。失败即停止，**不自动重试、无跨批事务**。已接收的批次不会回滚；超时、部分写入等情形需回查目标后决定是否重跑。
+每批最多 `batch_size` 行（默认 5000）及 8 MiB 未压缩数据；请求超时 30 秒，不跟随重定向，仅 2xx 算接收。默认失败即停止，不自动重试；无跨批事务。已接收的批次不会回滚；超时、部分写入等情形需回查目标后决定是否重跑。
 
 退出码 0 表示完成。stderr 汇总 `files`（已完整处理文件）、`read`（进入管道）、`filtered`（规则或脚本丢弃）、`prepared`（已通过校验，不等于写入成功）、`http_accepted`（收到 2xx 的行数）。解析错误可能包含数据内容，请保护日志。
 

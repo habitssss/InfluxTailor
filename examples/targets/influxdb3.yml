@@ -1,0 +1,6 @@
+data_path: export.lp
+destination:
+  type: influxdb3
+  url: http://127.0.0.1:8181
+  database: test
+  # authorization_env: IT_AUTH

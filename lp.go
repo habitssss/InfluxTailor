@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/influxdata/influxdb/models"
@@ -16,6 +17,28 @@ type lpCache struct {
 	prefix, tagged []byte
 	tagLen         int
 	rejected       bool
+	additions      []lpAddition
+	generalTags    bool
+}
+
+// One immutable configuration per scanner. Compile sorted, escaped fragments
+// once instead of building a map, sorting and reparsing every new series.
+type lpAddition struct{ key, pair []byte }
+
+func (c *lpCache) initTags(tags map[string]string) {
+	size := 0
+	for k, v := range tags {
+		size += len(k) + len(v) + 2
+		if size > 4096 || !identifier([]byte(k)) || v == "" || strings.ContainsAny(v, "\\\r\n") || !models.ValidKeyToken(v) {
+			c.generalTags = true
+			return
+		}
+	}
+	sorted := models.NewTags(tags)
+	c.additions = make([]lpAddition, len(sorted))
+	for i, t := range sorted {
+		c.additions[i] = lpAddition{t.Key, sorted[i : i+1].HashKey()}
+	}
 }
 
 func (c *lpCache) match(line []byte, cfg *config.Config) (int64, bool) {
@@ -23,49 +46,91 @@ func (c *lpCache) match(line []byte, cfg *config.Config) (int64, bool) {
 		return 0, false
 	}
 	if len(c.prefix) == 0 || !bytes.HasPrefix(line, c.prefix) {
-		key, rest, ok := bytes.Cut(line, []byte(" "))
-		if !ok {
+		if !c.setPrefix(line, cfg) {
 			return 0, false
 		}
-		name, tags, hasTags := bytes.Cut(key, []byte(","))
-		if !identifier(name) {
-			return 0, false
-		}
-		var prev []byte
-		for hasTags {
-			var pair []byte
-			pair, tags, hasTags = bytes.Cut(tags, []byte(","))
-			k, v, ok := bytes.Cut(pair, []byte("="))
-			// Unsorted, repeated or escaped keys need the full InfluxDB parser.
-			if !ok || !identifier(k) || !identifier(v) || bytes.Compare(prev, k) >= 0 {
-				return 0, false
-			}
-			prev = k
-		}
-		field, _, ok := bytes.Cut(rest, []byte("="))
-		if !ok || !identifier(field) {
-			return 0, false
-		}
-		prefix := line[:len(key)+len(field)+2]
-		if cfg != nil && len(cfg.AddTags) > 0 {
-			m := models.ParseTags(key).Map()
-			maps.Copy(m, cfg.AddTags)
-			tagged := models.MakeKey(name, models.NewTags(m))
-			tagged = append(tagged, prefix[len(key):]...)
-			if len(tagged) > 4096 {
-				return 0, false
-			}
-			if _, err := parseLine(append(tagged, "0 1"...)); err != nil {
-				return 0, false
-			}
-			c.tagged = tagged
-			c.tagLen = len(tagged)
-		}
-		c.prefix = append(c.prefix[:0], prefix...)
-		c.rejected = cfg != nil && len(cfg.Measurements) > 0 && !slices.Contains(cfg.Measurements, string(name))
 	}
-	rest := line[len(c.prefix):]
-	return lpValues(rest)
+	return lpValues(line[len(c.prefix):])
+}
+
+func (c *lpCache) setPrefix(line []byte, cfg *config.Config) bool {
+	i := lpIdentEnd(line, 0)
+	if i == 0 {
+		return false
+	}
+	name := line[:i]
+	// Invalidate before reusing tagged: even a failed merge must not poison a later hit.
+	c.prefix = c.prefix[:0]
+	c.tagLen = 0
+	if cfg != nil && len(cfg.AddTags) > 0 && c.additions == nil && !c.generalTags {
+		c.initTags(cfg.AddTags)
+	}
+	pending := c.additions
+	var dst []byte
+	if len(pending) > 0 {
+		dst = append(c.tagged[:0], name...)
+	}
+	var prev []byte
+	for i < len(line) && line[i] == ',' {
+		start := i
+		i = lpIdentEnd(line, start+1)
+		if i == start+1 || i == len(line) || line[i] != '=' {
+			return false
+		}
+		k := line[start+1 : i]
+		// Validate even values that are going to be overwritten.
+		value := i + 1
+		i = lpIdentEnd(line, value)
+		if i == value || bytes.Compare(prev, k) >= 0 {
+			return false
+		}
+		prev = k
+		if dst != nil {
+			for len(pending) > 0 && bytes.Compare(pending[0].key, k) < 0 {
+				dst = append(dst, pending[0].pair...)
+				pending = pending[1:]
+			}
+			if len(pending) == 0 || !bytes.Equal(pending[0].key, k) {
+				dst = append(dst, line[start:i]...)
+			}
+			// On equality the configured pair stays pending until the next key.
+		}
+	}
+	if i == len(line) || line[i] != ' ' {
+		return false
+	}
+	key := line[:i]
+	i = lpIdentEnd(line, i+1)
+	if i == len(key)+1 || i == len(line) || line[i] != '=' {
+		return false
+	}
+	prefix := line[:i+1]
+	if dst != nil {
+		for _, tag := range pending {
+			dst = append(dst, tag.pair...)
+		}
+		dst = append(dst, prefix[len(key):]...)
+	} else if c.generalTags {
+		// Preserve the original last-series cache for unusual configuration tokens.
+		m := models.ParseTags(key).Map()
+		maps.Copy(m, cfg.AddTags)
+		dst = models.MakeKey(name, models.NewTags(m))
+		dst = append(dst, prefix[len(key):]...)
+		if len(dst) > 4096 {
+			return false
+		}
+		if _, err := parseLine(append(dst, "0 1"...)); err != nil {
+			return false
+		}
+	}
+	if len(dst) > 4096 {
+		return false
+	}
+	c.tagged = dst
+	c.tagLen = len(dst)
+	c.prefix = append(c.prefix, prefix...)
+	c.rejected = cfg != nil && len(cfg.Measurements) > 0 && !slices.Contains(cfg.Measurements, string(name))
+	return true
 }
 
 func (c *lpCache) process(line []byte, s *source) (bool, error) {
@@ -158,11 +223,19 @@ func digits(b []byte) bool {
 	return len(b) > 0
 }
 
-func identifier(b []byte) bool {
-	for _, v := range b {
-		if !(v >= 'a' && v <= 'z' || v >= 'A' && v <= 'Z' || v >= '0' && v <= '9' || v == '_' || v == '-') {
-			return false
-		}
+// Scan and validate in one pass; callers check the delimiter at the returned offset.
+var lpIdentByte = func() (valid [256]bool) {
+	for _, ch := range "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" {
+		valid[ch] = true
 	}
-	return len(b) > 0
+	return
+}()
+
+func lpIdentEnd(line []byte, i int) int {
+	for i < len(line) && lpIdentByte[line[i]] {
+		i++
+	}
+	return i
 }
+
+func identifier(b []byte) bool { return len(b) > 0 && lpIdentEnd(b, 0) == len(b) }

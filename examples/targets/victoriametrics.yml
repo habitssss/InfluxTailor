@@ -1,0 +1,5 @@
+data_path: export.lp
+destination:
+  type: victoriametrics
+  url: http://127.0.0.1:8428
+  # authorization_env: IT_AUTH

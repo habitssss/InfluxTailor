@@ -1,0 +1,7 @@
+data_path: export.lp
+destination:
+  type: tdengine
+  url: http://127.0.0.1:6041
+  database: demo
+  authorization_env: IT_AUTH
+compress: true

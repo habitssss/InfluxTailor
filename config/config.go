@@ -48,20 +48,27 @@ func (db InfluxDB2) Authorization() string {
 }
 
 type Config struct {
-	Source       *InfluxDB2        `yaml:"influxdb2_source,omitempty"`
-	Target       *InfluxDB2        `yaml:"influxdb2_target,omitempty"`
-	DataPath     string            `yaml:"data_path,omitempty"`
-	OutputPath   string            `yaml:"output_path,omitempty"`
-	Overwrite    bool              `yaml:"overwrite,omitempty"`
-	Compress     bool              `yaml:"compress"`
-	HTTPURL      string            `yaml:"http_url,omitempty"`
-	AuthEnv      string            `yaml:"authorization_env,omitempty"`
-	BatchSize    int               `yaml:"batch_size,omitempty"`
-	Measurements []string          `yaml:"measurements,omitempty"`
-	Start        *time.Time        `yaml:"start,omitempty"`
-	End          *time.Time        `yaml:"end,omitempty"`
-	AddTags      map[string]string `yaml:"add_tags,omitempty"`
-	Script       string            `yaml:"script,omitempty"`
+	CheckpointPath string            `yaml:"checkpoint_path,omitempty"`
+	MaxRetries     int               `yaml:"max_retries,omitempty"`
+	Adaptive       bool              `yaml:"adaptive,omitempty"`
+	Destination    *Destination      `yaml:"destination,omitempty"`
+	DataPaths      []string          `yaml:"data_paths,omitempty"`
+	ReadWorkers    int               `yaml:"read_workers,omitempty"`
+	WriteWorkers   int               `yaml:"write_workers,omitempty"`
+	Source         *InfluxDB2        `yaml:"influxdb2_source,omitempty"`
+	Target         *InfluxDB2        `yaml:"influxdb2_target,omitempty"`
+	DataPath       string            `yaml:"data_path,omitempty"`
+	OutputPath     string            `yaml:"output_path,omitempty"`
+	Overwrite      bool              `yaml:"overwrite,omitempty"`
+	Compress       bool              `yaml:"compress"`
+	HTTPURL        string            `yaml:"http_url,omitempty"`
+	AuthEnv        string            `yaml:"authorization_env,omitempty"`
+	BatchSize      int               `yaml:"batch_size,omitempty"`
+	Measurements   []string          `yaml:"measurements,omitempty"`
+	Start          *time.Time        `yaml:"start,omitempty"`
+	End            *time.Time        `yaml:"end,omitempty"`
+	AddTags        map[string]string `yaml:"add_tags,omitempty"`
+	Script         string            `yaml:"script,omitempty"`
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -83,8 +90,28 @@ func LoadConfig(path string) (*Config, error) {
 }
 
 func (c Config) Validate() error {
-	if (c.DataPath != "") == (c.Source != nil) {
-		return errors.New("choose exactly one of data_path or influxdb2_source")
+	if (c.DataPath != "" && len(c.DataPaths) > 0) || ((c.DataPath != "" || len(c.DataPaths) > 0) == (c.Source != nil)) {
+		return errors.New("choose exactly one of data_path, data_paths or influxdb2_source")
+	}
+	if c.MaxRetries < 0 || c.MaxRetries > 10 {
+		return errors.New("max_retries must be 0..10")
+	}
+	if c.OutputPath != "" && (c.CheckpointPath != "" || c.MaxRetries != 0 || c.Adaptive) {
+		return errors.New("checkpoint_path, adaptive and max_retries require HTTP output")
+	}
+	if c.CheckpointPath != "" && (c.Source != nil || c.DataPath == "-" || c.Script != "" || !strings.HasSuffix(c.CheckpointPath, ".json")) {
+		return errors.New("checkpoint_path must end in .json and requires immutable files without scripts")
+	}
+	if c.ReadWorkers < 0 || c.ReadWorkers > 8 || c.ReadWorkers > 1 && (c.Source != nil || c.DataPath == "-") {
+		return errors.New("read_workers must be 0..8; concurrent reads require files")
+	}
+	for _, p := range c.DataPaths {
+		if p == "" || p == "-" {
+			return errors.New("data_paths requires nonempty file or directory paths")
+		}
+	}
+	if c.WriteWorkers < 0 || c.WriteWorkers > 8 || c.WriteWorkers > 1 && c.OutputPath != "" {
+		return errors.New("write_workers must be 0..8; concurrent writes require HTTP")
 	}
 	if c.Source != nil {
 		if e := c.Source.Validate(); e != nil {
@@ -94,7 +121,14 @@ func (c Config) Validate() error {
 			return errors.New("influxdb2_source requires start and end")
 		}
 	}
-	if c.Target != nil {
+	if c.Destination != nil {
+		if c.Target != nil || c.HTTPURL != "" || c.OutputPath != "" || c.AuthEnv != "" {
+			return errors.New("destination conflicts with other output settings")
+		}
+		if _, _, err := c.Destination.Resolve(); err != nil {
+			return fmt.Errorf("destination: %w", err)
+		}
+	} else if c.Target != nil {
 		if c.HTTPURL != "" || c.OutputPath != "" || c.AuthEnv != "" {
 			return errors.New("influxdb2_target conflicts with other output settings")
 		}
@@ -105,9 +139,9 @@ func (c Config) Validate() error {
 			return errors.New("source and target bucket must differ")
 		}
 	} else if (c.HTTPURL == "") == (c.OutputPath == "") {
-		return errors.New("choose exactly one of output_path, http_url or influxdb2_target")
+		return errors.New("choose exactly one of output_path, http_url, destination or influxdb2_target")
 	}
-	if (c.HTTPURL != "" || c.Target != nil) && c.BatchSize < 1 {
+	if (c.HTTPURL != "" || c.Target != nil || c.Destination != nil) && c.BatchSize < 1 {
 		return errors.New("batch_size must be positive")
 	}
 	if c.Start != nil && c.End != nil && !c.Start.Before(*c.End) {

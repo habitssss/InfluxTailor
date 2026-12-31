@@ -9,9 +9,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
-	"io/fs"
 	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -25,50 +23,13 @@ import (
 const maxLine = 8 << 20
 
 type source struct {
-	cfg    config.Config
-	chunks []exportChunk
-	send   emit
-	bulk   func([]byte) error
-	write  func([]byte) error // sink consumes the bytes before returning
+	progress *checkpoint
+	cfg      config.Config
+	chunks   []exportChunk
+	send     emit
+	bulk     func([]byte) error
+	write    func([]byte) error // sink consumes the bytes before returning
 	*stats
-}
-
-func (s *source) extract(ctx context.Context) error {
-	path := s.cfg.DataPath
-	err := filepath.WalkDir(path, func(name string, d fs.DirEntry, e error) error {
-		if e != nil {
-			return e
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			if name == path {
-				return errors.New("expected regular file or directory")
-			}
-			return nil
-		}
-		switch {
-		case strings.HasSuffix(name, ".tsm"):
-			e = s.readTSM(ctx, name)
-		case name == path && (strings.HasSuffix(name, ".lp") || strings.HasSuffix(name, ".lp.gz")):
-			e = s.readLP(ctx, name)
-		default:
-			return nil
-		}
-		if e != nil {
-			return fmt.Errorf("%s: %w", name, e)
-		}
-		s.files++
-		return nil
-	})
-	if err == nil && s.files == 0 {
-		return errors.New("no input: expected .tsm files or a single .lp/.lp.gz file")
-	}
-	return err
 }
 
 func parseLine(b []byte) (models.Point, error) {
@@ -82,13 +43,13 @@ func parseLine(b []byte) (models.Point, error) {
 	return ps[0], nil
 }
 
-func (s *source) readLP(ctx context.Context, name string) error {
+func withLP(ctx context.Context, name string, offset int64, consume func(io.Reader) error) error {
 	f, e := os.Open(name)
 	if e != nil {
 		return e
 	}
 	defer f.Close()
-	br := bufio.NewReader(f)
+	br := bufio.NewReader(contextReader{ctx, f})
 	var r io.Reader = br
 	if magic, _ := br.Peek(2); bytes.Equal(magic, []byte{31, 139}) || strings.HasSuffix(name, ".gz") {
 		gz, e := gzip.NewReader(br)
@@ -97,9 +58,29 @@ func (s *source) readLP(ctx context.Context, name string) error {
 		}
 		defer gz.Close()
 		r = gz
+		if _, e := io.CopyN(io.Discard, r, offset); e != nil {
+			return e
+		}
+	} else if offset > 0 {
+		if _, e := f.Seek(offset, io.SeekStart); e != nil {
+			return e
+		}
+		br.Reset(contextReader{ctx, f})
 	}
+	return consume(r)
+}
+
+func (s *source) scanLP(ctx context.Context, r io.Reader) error {
+	var e error
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 65536), maxLine+2)
+	if p := s.progress; p != nil {
+		sc.Split(func(data []byte, eof bool) (int, []byte, error) {
+			n, b, e := bufio.ScanLines(data, eof)
+			p.current.Offset += int64(n)
+			return n, b, e
+		})
+	}
 	var lp lpCache
 	for n := 1; sc.Scan(); n++ {
 		if ctx.Err() != nil {
@@ -140,7 +121,11 @@ func (s *source) readTSM(ctx context.Context, name string) error {
 	defer r.Close()
 	var batch typedBlock
 	var entries []tsm1.IndexEntry
-	for i := range r.KeyCount() {
+	var resume position
+	if p := s.progress; p != nil && p.current.File == p.start.File {
+		resume = p.start
+	}
+	for i := resume.Key; i < r.KeyCount(); i++ {
 		key, kind := r.KeyAt(i)
 		series, field := tsm1.SeriesAndFieldFromCompositeKey(key)
 		if len(field) == 0 {
@@ -164,6 +149,14 @@ func (s *source) readTSM(ctx context.Context, name string) error {
 			blocks = blocks[done:]
 		}
 		for j := range blocks {
+			if i == resume.Key && j < resume.Block {
+				continue
+			}
+			if p := s.progress; p != nil {
+				p.current.Key = i
+				p.current.Block = j
+				p.current.Sample = 0
+			}
 			entry := &blocks[j]
 			if e := ctx.Err(); e != nil {
 				return e

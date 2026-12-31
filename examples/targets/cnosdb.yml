@@ -1,0 +1,7 @@
+data_path: export.lp
+destination:
+  type: cnosdb
+  url: http://127.0.0.1:8902
+  database: public
+  authorization_env: IT_AUTH
+compress: true

@@ -1,0 +1,6 @@
+data_path: export.lp
+destination:
+  type: greptimedb
+  url: http://127.0.0.1:4000
+  database: public
+  # authorization_env: IT_AUTH

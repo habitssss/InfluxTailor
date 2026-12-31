@@ -12,3 +12,15 @@ bench:
 .PHONY: matrix
 matrix:
 	bash scripts/matrix.sh
+
+.PHONY: targets
+targets:
+	python3 scripts/targets.py
+	python3 scripts/targets.py --gzip
+	bash scripts/extra_targets.sh
+
+.PHONY: recovery tsm-soak
+recovery:
+	python3 -B scripts/restart_test.py
+tsm-soak:
+	bash scripts/tsm_soak.sh

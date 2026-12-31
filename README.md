@@ -64,7 +64,7 @@ add_tags: {region: Shanghai}
 script: examples/clean.js
 ```
 
-Choose exactly one source (`data_path` or `influxdb2_source`) and one destination (`output_path`, `http_url`, or `influxdb2_target`).
+Choose exactly one source (`data_path`, `data_paths`, or `influxdb2_source`) and one destination (`output_path`, `http_url`, `destination`, or `influxdb2_target`).
 
 The pipeline matches measurement names exactly, filters by time, merges tags, runs the optional script, validates each line, and writes the result. `start` is inclusive and `end` is exclusive. Use RFC 3339 timestamps in UTC. Omitted filters impose no restriction. `add_tags` replaces existing values for matching keys.
 
@@ -74,6 +74,30 @@ The pipeline matches measurement names exactly, filters by time, merges tags, ru
 - **Snapshot consistency:** Use a **consistent, read-only snapshot of one bucket** and keep its tombstone files. The pure Go TSM1 reader from InfluxDB 1.8.10 verifies each block's CRC, decodes it, and applies tombstone deletion ranges. It does not read the WAL, unflushed cache, metadata, or InfluxDB 3 Parquet files. It does not merge or deduplicate across files. Do not point one job at a directory containing multiple buckets.
 - **What a script receives:** TSM and Flux deliver one field value per point. Fields with the same timestamp are not automatically combined. LP input preserves all fields on a line. For example, the three sample lines become five field values when read back from the database. Scripts should check whether a field exists before using it.
 - **Output:** Each line may occupy up to 8 MiB including the newline. `compress` defaults to `false`; use `.lp.gz` for gzip output. Keep output outside the database directory. InfluxTailor writes a temporary file in the destination directory and publishes it only after success. By default, this requires hard-link support to prevent overwrites. With `overwrite: true`, a rename replaces the destination. A read or script failure leaves the previous file intact.
+
+## Import an LP export into another database
+
+Set `output_path: export.lp` in the export job. Then run a second job against a prepared database, for example:
+
+```yaml
+data_path: export.lp
+destination:
+  type: greptimedb
+  url: http://127.0.0.1:4000
+  database: public
+batch_size: 5000
+```
+
+[Presets](examples/targets/) cover InfluxDB 1.x, InfluxDB 3 Core, QuestDB, VictoriaMetrics, GreptimeDB, TDengine and CnosDB. Use a base URL and, when needed, `destination.authorization_env` for the complete header value. Run `--dry-run` first. [Tested versions and limits](docs/targets.md) include QuestDB's µs and VictoriaMetrics' ms resolution, numeric-only VictoriaMetrics fields and multi-field row semantics. `make targets` runs isolated write/readback tests.
+
+### Scaling a job
+
+- `data_path: "-"` reads uncompressed LP on stdin. Alternatively set `data_paths: [/disk1/snapshot, /disk2/part.lp.gz]` and `read_workers: 2`. Paths are processed in listed order, directories in lexical walk order. Overlap and hard links to the same input are rejected. Workers read ahead LP/gzip or warm TSM file prefixes and tails, not entire TSM files. Keep snapshots immutable.
+- `write_workers: 4` allows four concurrent HTTP batches. Both worker settings default to serial (0 or 1) and are capped at 8. **Concurrent HTTP batches can arrive out of order.** A failure cancels pending work, but in-flight batches may already be stored. Use one writer for conflicting points. See [measurements and reproduction](docs/scaling.md).
+
+## Recover a large HTTP import
+
+[Recovery example](examples/recover.yml) · [Semantics and fault tests](docs/recovery.md). Set `checkpoint_path: import-progress.json` for immutable LP, LP.gz or TSM inputs without scripts. Run the same command again after inspecting a failure. `max_retries: 3` and `adaptive: true` optionally retry transient failures and adjust batch size and concurrency. A failed window may be replayed: **only use with duplicate-tolerant destinations**. `--runtime-stats` reports heap, GC and HTTP connection reuse.
 
 ## Write to an HTTP endpoint
 
@@ -91,7 +115,7 @@ Unlike `token_env`, `authorization_env` names a variable containing the **comple
 
 Each batch is limited to `batch_size` lines (default 5,000) and 8 MiB of uncompressed data. Requests time out after 30 seconds. The client does not follow redirects and counts only 2xx responses as accepted.
 
-**Writes stop on the first failure.** There are no automatic retries or transactions across batches. Previously accepted batches are not rolled back. After a timeout or partial write, inspect the destination before rerunning the job.
+**By default writes stop on the first failure.** There are no transactions across batches. Previously accepted batches are not rolled back. After a timeout or partial write, inspect the destination before rerunning the job.
 
 ### Read the job summary
 

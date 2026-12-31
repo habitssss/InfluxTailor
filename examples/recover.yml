@@ -1,0 +1,12 @@
+# Use only for immutable inputs and a destination that tolerates duplicate delivery.
+data_path: export.lp
+checkpoint_path: import-progress.json
+batch_size: 5000
+write_workers: 1
+max_retries: 3
+adaptive: true
+destination:
+  type: influxdb1
+  url: http://127.0.0.1:8086
+  database: test
+  # authorization_env: IT_AUTH

@@ -104,6 +104,12 @@ func (b *typedBlock) export(ctx context.Context, data []byte, s *source, deleted
 		return errors.New("TSM timestamp/value count mismatch")
 	}
 	for i, ns := range times {
+		if p := s.progress; p != nil {
+			if p.current.File == p.start.File && p.current.Key == p.start.Key && p.current.Block == p.start.Block && i < p.start.Sample {
+				continue
+			}
+			p.current.Sample = i + 1
+		}
 		if i%256 == 0 && ctx.Err() != nil {
 			return ctx.Err()
 		}

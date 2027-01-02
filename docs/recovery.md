@@ -1,4 +1,4 @@
-# Resumable HTTP imports
+# Resumable database imports
 
 Start with [examples/recover.yml](../examples/recover.yml). Use a private directory for the checkpoint; never put it in a database directory. Prepare the target database first. Keep the original input immutable until verification is complete.
 
@@ -12,8 +12,8 @@ Start with [examples/recover.yml](../examples/recover.yml). Use a private direct
 
 ## Checkpoints
 
-* Opt in with `checkpoint_path: import-progress.json` on Linux, macOS or FreeBSD. Supports regular LP, gzip LP and TSM file/directory inputs, including `data_paths`, and HTTP outputs. Not supported for stdin, scripts, live queries or file outputs. Export to an immutable LP file first for non-repeatable sources or transforms. Dry runs scan the full input without consulting or modifying the checkpoint.
-* After all batches in a window return 2xx, the client syncs a private temporary file, renames it and syncs the parent directory. The window is at most `write_workers` batches. This costs extra I/O; tune batch size, not durability. A `.lock` sidecar uses a nonblocking advisory lock released by process exit. Do not delete the lock while a writer is running. Use a local filesystem supporting flock, atomic rename and directory fsync.
+* Opt in with `checkpoint_path: import-progress.json` on Linux, macOS or FreeBSD. Supports regular LP, gzip LP and TSM file/directory inputs, including `data_paths`, and HTTP or TimescaleDB COPY outputs. Not supported for stdin, scripts, live queries or file outputs. Export to an immutable LP file first for non-repeatable sources or transforms. Dry runs scan the full input without consulting or modifying the checkpoint.
+* After all batches in a window are acknowledged (HTTP or a successful TimescaleDB COPY), the client syncs a private temporary file, renames it and syncs the parent directory. The window is at most `write_workers` batches. This costs extra I/O; tune batch size, not durability. A `.lock` sidecar uses a nonblocking advisory lock released by process exit. Do not delete the lock while a writer is running. Use a local filesystem supporting flock, atomic rename and directory fsync.
 * Previously completed files are skipped. Plain LP seeks to a byte offset; gzip replays decompression up to that offset in the current file. TSM resumes at a series key, block and sample, rechecking the block CRC. Split very large gzip archives to bound replay cost. The process counters refer to this invocation only.
 * State includes a versioned fingerprint of config, file paths, sizes and mtimes, including TSM tombstones, plus a checksum. No authorization values are stored. This **does not** detect all content changes, e.g. replacement with identical metadata, credentials pointing to another tenant or a restored/cleared destination. Keep the snapshot, binary, target and tenant fixed. Never edit the cursor. Use a fresh path for a deliberately new import. A completed state makes a repeat run a no-op. Validate destination data before retiring it.
 

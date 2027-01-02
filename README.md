@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-InfluxTailor is a Go command-line tool for filtering, transforming, and moving time-series data in batches. Read from a live InfluxDB OSS 2.x bucket, a TSM snapshot, or a Line Protocol (LP) file. Write the result to a local file or send it to a Line Protocol HTTP endpoint.
+InfluxTailor is a Go command-line tool for filtering, transforming, and moving time-series data in batches. Read from a live InfluxDB OSS 2.x bucket, a TSM snapshot, or a Line Protocol (LP) file. Write LP or Parquet files, load databases including ClickHouse and TimescaleDB, or send metrics via Prometheus Remote Write.
 
 The binary runs JavaScript and WebAssembly transforms without Node.js or a local `libflux` installation. File-to-file jobs need no database server. InfluxTailor moves data points, not users, permissions, tasks, dashboards, or retention policies. It is not a continuous replication service or a substitute for a database backup.
 
@@ -75,6 +75,18 @@ The pipeline matches measurement names exactly, filters by time, merges tags, ru
 - **What a script receives:** TSM and Flux deliver one field value per point. Fields with the same timestamp are not automatically combined. LP input preserves all fields on a line. For example, the three sample lines become five field values when read back from the database. Scripts should check whether a field exists before using it.
 - **Output:** Each line may occupy up to 8 MiB including the newline. `compress` defaults to `false`; use `.lp.gz` for gzip output. Keep output outside the database directory. InfluxTailor writes a temporary file in the destination directory and publishes it only after success. By default, this requires hard-link support to prevent overwrites. With `overwrite: true`, a rename replaces the destination. A read or script failure leaves the previous file intact.
 
+## Export to SQL, IoTDB, Prometheus or Parquet
+
+For a local columnar file, use the following job (no database required):
+
+```yaml
+data_path: examples/sample.lp
+output_path: export.parquet
+compress: true
+```
+
+The `.parquet` suffix selects Parquet; compression is internal Zstd. [ClickHouse](examples/targets/clickhouse.yml), [TimescaleDB](examples/targets/timescaledb.yml) and Parquet store one row per field with exact Unix nanoseconds and typed nullable values. Prepare the SQL tables first. [IoTDB](examples/targets/iotdb.yml) uses REST v2 and [Prometheus](examples/targets/prometheus.yml) uses Remote Write v1. Both assume millisecond timestamps and reject unaligned values by default. See [schemas, setup and readback tests](docs/formats.md). These adapters are outputs only. `make formats` runs isolated integration tests.
+
 ## Import an LP export into another database
 
 Set `output_path: export.lp` in the export job. Then run a second job against a prepared database, for example:
@@ -95,7 +107,7 @@ batch_size: 5000
 - `data_path: "-"` reads uncompressed LP on stdin. Alternatively set `data_paths: [/disk1/snapshot, /disk2/part.lp.gz]` and `read_workers: 2`. Paths are processed in listed order, directories in lexical walk order. Overlap and hard links to the same input are rejected. Workers read ahead LP/gzip or warm TSM file prefixes and tails, not entire TSM files. Keep snapshots immutable.
 - `write_workers: 4` allows four concurrent HTTP batches. Both worker settings default to serial (0 or 1) and are capped at 8. **Concurrent HTTP batches can arrive out of order.** A failure cancels pending work, but in-flight batches may already be stored. Use one writer for conflicting points. See [measurements and reproduction](docs/scaling.md).
 
-## Recover a large HTTP import
+## Recover a large database import
 
 [Recovery example](examples/recover.yml) · [Semantics and fault tests](docs/recovery.md). Set `checkpoint_path: import-progress.json` for immutable LP, LP.gz or TSM inputs without scripts. Run the same command again after inspecting a failure. `max_retries: 3` and `adaptive: true` optionally retry transient failures and adjust batch size and concurrency. A failed window may be replayed: **only use with duplicate-tolerant destinations**. `--runtime-stats` reports heap, GC and HTTP connection reuse.
 
@@ -127,7 +139,8 @@ Exit code `0` means the job completed. The summary goes to standard error. Prote
 | `read` | Points that entered the pipeline |
 | `filtered` | Points dropped by filters or the script |
 | `prepared` | Points that passed validation, not necessarily written |
-| `http_accepted` | Lines in batches that received a 2xx response |
+| `http_accepted` | LP lines in acknowledged HTTP batches |
+| `copy_accepted` | LP lines in successful TimescaleDB COPY batches |
 
 ## Custom transforms
 

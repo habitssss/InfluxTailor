@@ -125,6 +125,18 @@ func (c Config) Validate() error {
 		if c.Target != nil || c.HTTPURL != "" || c.OutputPath != "" || c.AuthEnv != "" {
 			return errors.New("destination conflicts with other output settings")
 		}
+		switch c.Destination.Type {
+		case "prometheus", "iotdb", "timescaledb":
+			if c.Compress {
+				return fmt.Errorf("%s does not support compress: true", c.Destination.Type)
+			}
+			if c.Destination.Type != "iotdb" && c.WriteWorkers > 1 {
+				return fmt.Errorf("%s requires serial writes", c.Destination.Type)
+			}
+			if c.Destination.Type == "timescaledb" && (c.MaxRetries != 0 || c.Adaptive) {
+				return errors.New("timescaledb COPY does not support HTTP retries or adaptive mode")
+			}
+		}
 		if _, _, err := c.Destination.Resolve(); err != nil {
 			return fmt.Errorf("destination: %w", err)
 		}
@@ -151,6 +163,9 @@ func (c Config) Validate() error {
 		if k == "" || v == "" || strings.ContainsAny(k+v, "\r\n") {
 			return errors.New("invalid tag")
 		}
+	}
+	if strings.HasSuffix(c.OutputPath, ".parquet.gz") {
+		return errors.New("use .parquet with internal compression")
 	}
 	if strings.HasSuffix(c.OutputPath, ".gz") && !c.Compress {
 		return errors.New(".gz requires compress: true")

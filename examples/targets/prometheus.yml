@@ -1,0 +1,7 @@
+data_path: export.lp
+write_workers: 1
+destination:
+  type: prometheus
+  url: http://127.0.0.1:9090
+  # authorization_env: IT_AUTH
+  # allow_precision_loss: true

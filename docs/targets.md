@@ -25,7 +25,9 @@ make build
 
 For a real transfer, supply your own export instead. Check the destination and credentials in the selected example before removing `--dry-run`. Synthetic points default to March 2024 and may be outside your retention window.
 
-## Tested combinations
+For **ClickHouse, TimescaleDB, Apache IoTDB, Prometheus Remote Write and Parquet**, see [additional output formats](formats.md).
+
+## Tested LP combinations
 
 [Examples](../examples/targets/) are starting points for local servers. Plain and gzip HTTP requests were tested for each preset. The compatibility claims below are for the listed samples and builds, not every release or schema.
 

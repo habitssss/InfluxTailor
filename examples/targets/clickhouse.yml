@@ -1,0 +1,8 @@
+data_path: export.lp
+destination:
+  type: clickhouse
+  url: http://127.0.0.1:8123
+  database: default
+  table: influx_points
+  authorization_env: IT_AUTH
+compress: true

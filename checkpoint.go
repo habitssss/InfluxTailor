@@ -38,7 +38,7 @@ func (r record) digest() string {
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 
-func openCheckpoint(ctx context.Context, c config.Config) (*checkpoint, error) {
+func openCheckpoint(ctx context.Context, c config.Config, targetIdentity ...string) (*checkpoint, error) {
 	paths := c.DataPaths
 	if len(paths) == 0 {
 		paths = []string{c.DataPath}
@@ -51,6 +51,11 @@ func openCheckpoint(ctx context.Context, c config.Config) (*checkpoint, error) {
 	enc := json.NewEncoder(h)
 	if err := enc.Encode(c); err != nil {
 		return nil, err
+	}
+	if len(targetIdentity) > 0 {
+		if err := enc.Encode(targetIdentity); err != nil {
+			return nil, err
+		}
 	}
 	for _, file := range files {
 		names := []string{file.name}

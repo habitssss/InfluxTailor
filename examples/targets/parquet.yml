@@ -1,0 +1,3 @@
+data_path: export.lp
+output_path: export.parquet
+compress: true

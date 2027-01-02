@@ -28,7 +28,7 @@ func TestExtraDestinations(t *testing.T) {
 			}
 		})
 	}
-	d := Destination{Type: "iotdb", URL: "https://host"}
+	d := Destination{Type: "unknown", URL: "https://host"}
 	if _, _, err := d.Resolve(); err == nil || !strings.Contains(err.Error(), "unsupported") {
 		t.Fatalf("expected unsupported destination error, got %v", err)
 	}

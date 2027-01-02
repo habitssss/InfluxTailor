@@ -41,13 +41,16 @@ func main() {
 		finishTrace()
 	}
 	fmt.Fprintf(os.Stderr, "dry_run=%t files=%d read=%d filtered=%d prepared=%d http_accepted=%d elapsed=%s\n", *dry, s.files, s.read, s.filtered, s.prepared, s.accepted, time.Since(start).Round(time.Millisecond))
+	if c.Destination != nil && c.Destination.Type == "timescaledb" {
+		fmt.Fprintf(os.Stderr, "copy_accepted=%d\n", s.copied)
+	}
 	if e != nil {
 		fmt.Fprintln(os.Stderr, e)
 		os.Exit(1)
 	}
 }
 
-type stats struct{ files, read, filtered, prepared, accepted int64 }
+type stats struct{ files, read, filtered, prepared, accepted, copied int64 }
 type emit func(models.Point) error
 
 func run(ctx context.Context, c config.Config, dry bool) (s stats, err error) {

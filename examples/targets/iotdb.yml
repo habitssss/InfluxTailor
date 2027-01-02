@@ -1,0 +1,7 @@
+data_path: export.lp
+destination:
+  type: iotdb
+  url: http://127.0.0.1:18080
+  database: root.demo
+  authorization_env: IT_AUTH
+compress: false

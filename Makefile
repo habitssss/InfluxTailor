@@ -24,3 +24,9 @@ recovery:
 	python3 -B scripts/restart_test.py
 tsm-soak:
 	bash scripts/tsm_soak.sh
+
+.PHONY: formats
+formats:
+	uv run --no-project --with pyarrow python -B scripts/columnar.py
+	bash scripts/iot-smoke.sh
+	bash scripts/promrw.sh

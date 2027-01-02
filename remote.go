@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -61,6 +62,7 @@ func checkedWriter(d config.Destination, write func([]byte) error) func([]byte) 
 }
 
 type batchWriter struct {
+	kind       string
 	gz         *gzip.Writer
 	compressed bytes.Buffer
 }
@@ -82,7 +84,19 @@ func (w *batchWriter) post(ctx context.Context, client *http.Client, endpoint, a
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "text/plain; charset=utf-8")
+	switch w.kind {
+	case "prometheus":
+		req.Header.Set("Content-Type", "application/x-protobuf")
+		req.Header.Set("Content-Encoding", "snappy")
+		req.Header.Set("X-Prometheus-Remote-Write-Version", "0.1.0")
+		req.Header.Set("User-Agent", "InfluxTailor/1")
+	case "iotdb":
+		req.Header.Set("Content-Type", "application/json")
+	case "clickhouse":
+		req.Header.Set("Content-Type", "application/x-ndjson")
+	default:
+		req.Header.Set("Content-Type", "text/plain; charset=utf-8")
+	}
 	if auth != "" {
 		req.Header.Set("Authorization", auth)
 	}
@@ -94,6 +108,19 @@ func (w *batchWriter) post(ctx context.Context, client *http.Client, endpoint, a
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && (w.kind == "iotdb" || w.kind == "clickhouse") {
+		body, e := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if e != nil {
+			return e
+		}
+		if w.kind == "iotdb" {
+			return checkIoT(body)
+		}
+		if len(bytes.TrimSpace(body)) > 0 || resp.Header.Get("X-ClickHouse-Exception-Code") != "" {
+			return errors.New("unexpected ClickHouse INSERT response")
+		}
+		return nil
+	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &writeFailure{resp.StatusCode, resp.Header.Get("Retry-After")}
@@ -101,21 +128,32 @@ func (w *batchWriter) post(ctx context.Context, client *http.Client, endpoint, a
 	return nil
 }
 
-func remote(ctx context.Context, c config.Config, s *stats, cancel context.CancelCauseFunc) (sink, error) {
+func remote(ctx context.Context, c config.Config, s *stats, cancel context.CancelCauseFunc, dry bool) (sink, error) {
+	var dest config.Destination
 	endpoint, auth := c.HTTPURL, os.Getenv(c.AuthEnv)
 	if c.Destination != nil {
 		var err error
-		endpoint, auth, err = c.Destination.Resolve()
+		dest = *c.Destination
+		endpoint, auth, err = dest.Resolve()
 		if err != nil {
 			return sink{}, err
 		}
 	} else if c.Target != nil {
 		endpoint, auth = c.Target.Endpoint(true), c.Target.Authorization()
 	}
+	var postgres pgCopy
+	var identity []string
+	if dest.Type == "timescaledb" {
+		if err := postgres.configure(dest); err != nil {
+			return sink{}, err
+		}
+		cfg := postgres.cfg
+		identity = []string{cfg.Host, strconv.Itoa(int(cfg.Port)), cfg.Database, cfg.User}
+	}
 	var cp *checkpoint
-	if c.CheckpointPath != "" {
+	if !dry && c.CheckpointPath != "" {
 		var e error
-		cp, e = openCheckpoint(ctx, c)
+		cp, e = openCheckpoint(ctx, c, identity...)
 		if e != nil {
 			return sink{}, fmt.Errorf("checkpoint: %w", e)
 		}
@@ -129,10 +167,10 @@ func remote(ctx context.Context, c config.Config, s *stats, cancel context.Cance
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConnsPerHost = workers
 	client := &http.Client{Timeout: 30 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	// No unbounded queue: the reader must acquire a slot before copying a batch.
+	// Bound outstanding requests; at most one additional batch is prepared by the reader.
 	slots := make(chan *batchWriter, workers)
 	for range workers {
-		w := new(batchWriter)
+		w := &batchWriter{kind: dest.Type}
 		if c.Compress {
 			w.gz = gzip.NewWriter(io.Discard)
 		}
@@ -167,6 +205,38 @@ func remote(ctx context.Context, c config.Config, s *stats, cancel context.Cance
 		if n == 0 {
 			return context.Cause(ctx)
 		}
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		data := buf.Bytes()
+		var err error
+		switch dest.Type {
+		case "iotdb":
+			data, err = encodeIoT(dest, data)
+		case "prometheus":
+			data, err = encodeProm(dest, data)
+		case "clickhouse":
+			data, err = encodeClickHouse(data)
+		case "timescaledb":
+			err = postgres.copy(ctx, dest, data, dry)
+		default:
+			data = bytes.Clone(data)
+		}
+		if err != nil {
+			return fmt.Errorf("%s batch %d: %w", dest.Type, seq+1, err)
+		}
+		if dry || dest.Type == "timescaledb" {
+			seq++
+			if !dry {
+				s.copied += int64(n)
+			}
+			buf.Reset()
+			n = 0
+			if cp != nil {
+				return cp.save(end)
+			}
+			return nil
+		}
 		var w *batchWriter
 		select {
 		case <-ctx.Done():
@@ -178,7 +248,7 @@ func remote(ctx context.Context, c config.Config, s *stats, cancel context.Cance
 		}
 		seq++
 		id, count := seq, n
-		data := bytes.Clone(buf.Bytes())
+
 		buf.Reset()
 		n = 0
 		send := func() {
@@ -236,6 +306,7 @@ func remote(ctx context.Context, c config.Config, s *stats, cancel context.Cance
 		wg.Wait()
 		s.accepted = accepted.Load()
 		client.CloseIdleConnections()
+		postgres.close()
 		if cp != nil {
 			cp.lock.Close()
 		}

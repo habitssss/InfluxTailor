@@ -5,11 +5,17 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 )
 
-// Destination selects a line protocol write API. URL is a server or proxy base.
+var sqlName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
+var treeRoot = regexp.MustCompile(`^root(\.[A-Za-z_][A-Za-z0-9_]*)+$`)
+
+// Destination selects a database write API. URL is a server or proxy base.
 type Destination struct {
+	Table              string `yaml:"table,omitempty" json:",omitempty"`
+	DSNEnv             string `yaml:"dsn_env,omitempty" json:",omitempty"`
 	AllowPrecisionLoss bool   `yaml:"allow_precision_loss,omitempty"`
 	Type               string `yaml:"type"`
 	URL                string `yaml:"url"`
@@ -19,6 +25,15 @@ type Destination struct {
 
 // Resolve returns a write URL and the entire Authorization header value.
 func (d Destination) Resolve() (endpoint, authorization string, err error) {
+	if d.Type == "timescaledb" {
+		if d.URL != "" || d.Database != "" || d.AuthorizationEnv != "" || d.AllowPrecisionLoss || !sqlName.MatchString(d.Table) || strings.TrimSpace(os.Getenv(d.DSNEnv)) == "" {
+			return "", "", errors.New("timescaledb requires table and populated dsn_env only")
+		}
+		return "", "", nil
+	}
+	if d.DSNEnv != "" || d.Table != "" && d.Type != "clickhouse" {
+		return "", "", errors.New("unexpected dsn_env or table")
+	}
 	u, e := url.Parse(d.URL)
 	if e != nil || u.Hostname() == "" || u.User != nil || strings.ContainsAny(d.URL, "?#") || (u.Scheme != "http" && u.Scheme != "https") {
 		return "", "", errors.New("expected HTTP(S) base URL without credentials, query or fragment")
@@ -30,6 +45,22 @@ func (d Destination) Resolve() (endpoint, authorization string, err error) {
 	base := strings.TrimRight(d.URL, "/")
 	db := url.QueryEscape(d.Database)
 	switch d.Type {
+	case "clickhouse":
+		if !sqlName.MatchString(d.Database) || !sqlName.MatchString(d.Table) || d.AllowPrecisionLoss {
+			return "", "", errors.New("clickhouse requires simple database and table identifiers without precision loss")
+		}
+		query := "INSERT INTO `" + d.Database + "`.`" + d.Table + "` (time_ns,measurement,tags_json,field_key,field_type,float_value,int_value,uint_value,bool_value,string_value) FORMAT JSONEachRow"
+		endpoint = base + "/?" + url.Values{"query": {query}, "wait_end_of_query": {"1"}}.Encode()
+	case "prometheus":
+		if d.Database != "" {
+			return "", "", errors.New("prometheus does not use database")
+		}
+		endpoint = base + "/api/v1/write"
+	case "iotdb":
+		if !treeRoot.MatchString(d.Database) || d.AuthorizationEnv == "" {
+			return "", "", errors.New("iotdb requires database (root.name) and authorization_env")
+		}
+		endpoint = base + "/rest/v2/insertRecords"
 	case "influxdb1", "influxdb3", "greptimedb", "tdengine", "cnosdb":
 		if d.AllowPrecisionLoss {
 			return "", "", fmt.Errorf("%s does not use allow_precision_loss", d.Type)

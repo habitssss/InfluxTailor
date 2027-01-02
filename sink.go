@@ -22,11 +22,22 @@ type sink struct {
 }
 
 func newSink(ctx context.Context, c config.Config, dry bool, s *stats, cancel context.CancelCauseFunc) (sink, error) {
+	if c.Destination != nil {
+		switch c.Destination.Type {
+		case "prometheus", "iotdb", "clickhouse", "timescaledb":
+			return remote(ctx, c, s, cancel, dry)
+		}
+	}
+	isParquet := strings.HasSuffix(c.OutputPath, ".parquet")
 	if dry {
-		return sink{write: func([]byte) error { return nil }, finish: func() error { return nil }, cleanup: func() {}}, nil
+		write := func([]byte) error { return nil }
+		if isParquet {
+			write = func(line []byte) error { return fieldRows(line, func(fieldRow) error { return nil }) }
+		}
+		return sink{write: write, finish: func() error { return nil }, cleanup: func() {}}, nil
 	}
 	if c.HTTPURL != "" || c.Target != nil || c.Destination != nil {
-		return remote(ctx, c, s, cancel)
+		return remote(ctx, c, s, cancel, false)
 	}
 	path := c.OutputPath
 	if strings.HasSuffix(path, ".tsm") || strings.HasSuffix(path, ".tombstone") || strings.HasSuffix(path, ".wal") {
@@ -49,9 +60,35 @@ func newSink(ctx context.Context, c config.Config, dry bool, s *stats, cancel co
 	if e != nil {
 		return sink{}, e
 	}
-	var w io.Writer = f
+	var out sink
+	if isParquet {
+		out = parquetSink(f, c.Compress)
+	} else {
+		out = lpSink(f, c.Compress)
+	}
+	out.cleanup = func() { f.Close(); os.Remove(f.Name()) }
+	finish := out.finish
+	out.finish = func() error {
+		if err := finish(); err != nil {
+			return err
+		}
+		if e := f.Sync(); e != nil {
+			return e
+		}
+		if e := f.Close(); e != nil {
+			return e
+		}
+		if c.Overwrite {
+			return os.Rename(f.Name(), path)
+		}
+		return os.Link(f.Name(), path)
+	}
+	return out, nil
+}
+
+func lpSink(w io.Writer, compress bool) sink {
 	var gz *gzip.Writer
-	if c.Compress {
+	if compress {
 		gz = gzip.NewWriter(w)
 		w = gz
 	}
@@ -64,7 +101,7 @@ func newSink(ctx context.Context, c config.Config, dry bool, s *stats, cancel co
 			}
 			return bw.WriteByte('\n')
 		},
-		cleanup: func() { f.Close(); os.Remove(f.Name()) },
+
 		finish: func() error {
 			if e := bw.Flush(); e != nil {
 				return e
@@ -74,15 +111,6 @@ func newSink(ctx context.Context, c config.Config, dry bool, s *stats, cancel co
 					return e
 				}
 			}
-			if e := f.Sync(); e != nil {
-				return e
-			}
-			if e := f.Close(); e != nil {
-				return e
-			}
-			if c.Overwrite {
-				return os.Rename(f.Name(), path)
-			}
-			return os.Link(f.Name(), path)
-		}}, nil
+			return nil
+		}}
 }

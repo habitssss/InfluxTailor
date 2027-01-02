@@ -1,0 +1,6 @@
+data_path: export.lp
+destination:
+  type: timescaledb
+  dsn_env: IT_PG_DSN
+  table: influx_points
+batch_size: 5000
